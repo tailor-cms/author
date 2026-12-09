@@ -1,0 +1,170 @@
+name: Security
+# Scans the image we ship. Findings go to the Security tab, and the counts
+# to the run summary and the PR. Fails on fixable HIGH or CRITICAL findings.
+# CodeQL runs separately, through the repository's default setup.
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  schedule:
+    # Mondays at 04:10 UTC, to catch newly published advisories.
+    # minute hour day-of-month month day-of-week (0 is Sunday)
+    - cron: '10 4 * * 1'
+
+# Read-only unless a job asks for more.
+permissions:
+  contents: read
+
+# A new push cancels the previous run for the same branch or PR.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Builds the image and scans what ends up inside it
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Same name deploy.yml publishes under
+      IMAGE: ${{ github.repository }}:scan
+    permissions:
+      # Check out the code
+      contents: read
+      # Upload findings to the Security tab
+      security-events: write
+      # Post the finding counts on the pull request
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Don't leave the token on disk for later steps
+          persist-credentials: false
+      # Same build as deploy.yml, so we scan what we ship
+      - name: Build image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          # Keep the image local for the scans; nothing is pushed
+          load: true
+          tags: ${{ env.IMAGE }}
+      # Trivy finds known vulnerabilities in system packages and libraries
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          severity: HIGH,CRITICAL
+          # Without it, SARIF output includes every severity
+          limit-severities-for-sarif: true
+          # Skip issues with no fix released yet
+          ignore-unfixed: true
+          # Fail the run on findings; later steps still run
+          exit-code: '1'
+          format: sarif
+          output: trivy.sarif
+      - name: Send Trivy findings to the Security tab
+        id: trivy-upload
+        if: ${{ !cancelled() && hashFiles('trivy.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: trivy.sarif
+          # Keeps each tool's findings separate
+          category: trivy-image
+      # SBOM: every package and version in the image, kept as a run artifact.
+      # When a new advisory lands, it shows whether we ship the package
+      - name: Generate SBOM
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.IMAGE }}
+          format: spdx-json
+          artifact-name: ${{ github.event.repository.name }}-sbom.spdx.json
+          # Also saved for the Grype scan
+          output-file: sbom.spdx.json
+      # A second scanner, working from the SBOM. It also checks Node itself,
+      # which Trivy misses
+      - name: Scan SBOM with Grype
+        if: ${{ !cancelled() && hashFiles('sbom.spdx.json') != '' }}
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          sbom: sbom.spdx.json
+          # Lowest severity that fails the run
+          severity-cutoff: high
+          # Skip issues with no fix released yet
+          only-fixed: true
+          fail-build: true
+          output-format: sarif
+          output-file: grype.sarif
+      - name: Send Grype findings to the Security tab
+        id: grype-upload
+        if: ${{ !cancelled() && hashFiles('grype.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: grype.sarif
+          category: grype-sbom
+      # Counts open alerts the way the Security tab shows them, so dismissed
+      # findings drop out. On a PR, also what it adds or fixes against main
+      - name: Count findings for the run summary
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/sarif-summary
+        with:
+          title: Image vulnerabilities with a fix available
+          files: |
+            Trivy (image)=trivy.sarif
+            Grype (SBOM)=grype.sarif
+          output: summary.md
+      # One comment per PR, updated on each push
+      - name: Post finding counts on the PR
+        if: >-
+          !cancelled() && github.event_name == 'pull_request'
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && hashFiles('summary.md') != ''
+        uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # v3.0.5
+        with:
+          header: security-scan
+          path: summary.md
+
+  # Fails a PR that adds or updates a dependency with a known HIGH or
+  # CRITICAL vulnerability. Existing issues don't count
+  dependencies:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Review dependency changes
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+
+  # OpenSSF Scorecard rates supply-chain practices (pinned actions, token
+  # permissions, branch protection). Results go to the Security tab and the
+  # public Scorecard API. Main branch only
+  scorecard:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # Check out the code
+      contents: read
+      # Upload findings to the Security tab
+      security-events: write
+      # Lets the Scorecard API verify the results come from this workflow
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run Scorecard
+        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: scorecard.sarif
+          results_format: sarif
+          publish_results: true
+      - name: Send Scorecard findings to the Security tab
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: scorecard.sarif
+          category: scorecard
