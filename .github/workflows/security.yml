@@ -181,8 +181,7 @@ jobs:
   # permissions, branch protection). Results go to the Security tab and the
   # public Scorecard API. Main branch only
   scorecard:
-    # TEMP: run once on this PR. Restore before merge:
-    # if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
