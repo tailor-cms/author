@@ -108,13 +108,50 @@ jobs:
       # findings drop out. On a PR, also what it adds or fixes against main
       - name: Count findings for the run summary
         if: ${{ !cancelled() }}
-        uses: ./.github/actions/sarif-summary
-        with:
-          title: Image vulnerabilities with a fix available
-          files: |
-            Trivy (image)=trivy.sarif
-            Grype (SBOM)=grype.sarif
-          output: summary.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_REF: refs/heads/${{ github.event.repository.default_branch }}
+          TRIVY_UPLOAD: ${{ steps.trivy-upload.outcome }}
+          GRYPE_UPLOAD: ${{ steps.grype-upload.outcome }}
+        run: |
+          # Prints "number severity" for each open alert of a tool on a ref.
+          # An alert keeps its number across branches
+          alerts() {
+            gh api --paginate \
+              --jq '.[] | "\(.number) \(.rule.security_severity_level)"' \
+              "repos/$GITHUB_REPOSITORY/code-scanning/alerts?tool_name=$1&ref=$2&state=open&per_page=100"
+          }
+          # One table row: counts by severity, then new and fixed against main.
+          # Without this run's upload, the alerts would be stale or missing
+          row() {
+            if [ "$3" != success ] || ! alerts "$2" "$GITHUB_REF" > now.txt; then
+              echo "| $1 | - | - | - | - | - |"
+              return
+            fi
+            critical=$(grep -c ' critical$' now.txt || true)
+            high=$(grep -c ' high$' now.txt || true)
+            lower=$(( $(wc -l < now.txt) - critical - high ))
+            new=- fixed=-
+            if [ "$GITHUB_REF" != "$BASE_REF" ] \
+              && alerts "$2" "$BASE_REF" > base.txt; then
+              cut -d' ' -f1 now.txt | sort > now.ids
+              cut -d' ' -f1 base.txt | sort > base.ids
+              new=$(( $(comm -23 now.ids base.ids | wc -l) ))
+              fixed=$(( $(comm -13 now.ids base.ids | wc -l) ))
+            fi
+            echo "| $1 | $critical | $high | $lower | $new | $fixed |"
+          }
+          {
+            echo "### Image vulnerabilities with a fix available"
+            echo
+            echo "| Scanner | Critical | High | Lower | New | Fixed |"
+            echo "| --- | ---: | ---: | ---: | ---: | ---: |"
+            row "Trivy (image)" Trivy "$TRIVY_UPLOAD"
+            row "Grype (SBOM)" grype "$GRYPE_UPLOAD"
+            echo
+            echo "New and Fixed compare with main. Details: Security tab > Code scanning."
+          } > summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
       # One comment per PR, updated on each push
       - name: Post finding counts on the PR
         if: >-
