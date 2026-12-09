@@ -10,6 +10,8 @@ on:
     # Mondays at 04:10 UTC, to catch newly published advisories.
     # minute hour day-of-month month day-of-week (0 is Sunday)
     - cron: '10 4 * * 1'
+  # Run by hand from the Actions tab, e.g. to refresh the Scorecard score
+  workflow_dispatch:
 
 # Read-only unless a job asks for more.
 permissions:
@@ -179,7 +181,8 @@ jobs:
   # permissions, branch protection). Results go to the Security tab and the
   # public Scorecard API. Main branch only
   scorecard:
-    if: github.event_name != 'pull_request'
+    # TEMP: run once on this PR. Restore before merge:
+    # if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
